@@ -88,9 +88,13 @@ func (p *prompter) promptConfig(seed Config) (*Config, error) {
 	cfg := &Config{
 		Timeout:    seed.Timeout,
 		NoTCPCheck: seed.NoTCPCheck,
+		ListLimit:  seed.ListLimit,
 	}
 	if cfg.Timeout == 0 {
 		cfg.Timeout = 5 * time.Second
+	}
+	if cfg.ListLimit == 0 {
+		cfg.ListLimit = 100
 	}
 
 	// 1. 数据库类型

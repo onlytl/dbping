@@ -13,6 +13,7 @@
 - 每种失败都附排查提示：连接超时提示查防火墙/白名单、认证失败提示 MySQL 账号 Host 限制等
 - 密码隐藏输入，不接受明文参数，避免留在 shell 历史和进程列表里；脚本可用环境变量传密码
 - 支持 TLS（含跳过证书校验，适配自签名证书）
+- **连接成功后可查看数据库列表和数据表**（表名、类型/引擎、行数估算、大小）；Redis 显示键空间概况和示例键
 - 测完可连续再测下一个连接，上一轮输入自动作为默认值
 - 退出码明确（0 成功 / 1 连接失败 / 2 参数错误），方便脚本判断
 - 纯 Go 实现、`CGO_ENABLED=0` 静态链接，交叉编译到各平台都是单文件
@@ -38,7 +39,7 @@ Windows 下把 `./dbping` 换成 `.\dbping.exe`。
 
 ```text
 $ ./dbping
-dbping 0.1.0 —— 数据库连接测试
+dbping 0.2.0 —— 数据库连接测试
 请选择数据库类型：
   1) MySQL
   2) PostgreSQL
@@ -58,6 +59,22 @@ dbping 0.1.0 —— 数据库连接测试
       服务器版本：8.0.36
 结果：✓ 连接成功（总耗时 17ms）
 
+查看数据库列表和数据表？ [Y/n]: y
+
+数据库列表（共 5 个）：
+  1) information_schema（系统）
+  2) mydb（当前）
+  3) mysql（系统）
+  4) performance_schema（系统）
+  5) sys（系统）
+输入序号或库名查看其数据表（输入 - 跳过） [mydb]:
+
+数据库 mydb 的数据表（共 3 张）：
+  表名        类型/引擎    行数(估算)    大小
+  orders      BASE TABLE   98,765        24.5 MB
+  products    BASE TABLE   1,024         512.0 KB
+  users       BASE TABLE   12,345        2.3 MB
+
 再测一个连接？ [y/N]:
 ```
 
@@ -69,6 +86,27 @@ dbping 0.1.0 —— 数据库连接测试
 - 选了 TLS 后还会问是否跳过证书校验（自签名证书时选是）。
 
 测完选择「再测一个」时，上一轮的主机、端口、用户名等会作为默认值（密码不保留），方便连续测试源库和目标库。
+
+### 查看数据库和数据表
+
+连接成功后，交互模式会询问是否查看数据库列表和数据表（默认是）：先列出所有数据库（标出当前库和系统库），输入序号或库名即可查看该库的数据表，包括表名、类型/引擎、行数估算和大小；输入 `-` 跳过。
+
+- **MySQL**：查 `information_schema`，行数和大小是估算值；账号只能看到自己有权限的库和表。
+- **PostgreSQL**：列出所有数据库，查看某库时会连到那个库，列出各 schema 下的表/视图（显示为 `schema.表名`，不含系统 schema）。
+- **ClickHouse**：查 `system.databases` / `system.tables`，类型列显示引擎（如 MergeTree）。
+- **Redis**：没有数据表的概念，改为显示键空间概况（每个 DB 有多少键、多少设了过期时间）和当前 DB 的示例键（最多 20 个，带类型，用 `SCAN` 采样，不阻塞服务端）。`INFO` 被禁用时会自动降级为只显示当前 DB。
+
+数据表默认最多显示 100 张，超过会提示总数；可用 `--list-limit` 调整（1-10000）。
+
+参数模式加 `--list` 即可在连接成功后自动列出数据库列表和当前库（`--database` 指定）的数据表：
+
+```bash
+./dbping --type mysql --host 192.168.1.10 --user root --database mydb --list
+./dbping --type clickhouse --host 10.0.0.6 --database analytics --list --list-limit 500
+./dbping --type redis --host 10.0.0.7 --list
+```
+
+未指定 `--database` 时（MySQL）只列数据库列表。查看失败（例如账号没有查看元数据的权限）时，参数模式退出码为 1；交互模式会提示原因但不影响连接测试结果。
 
 ### 参数模式（脚本调用）
 
@@ -131,6 +169,8 @@ fi
 | `--tls-skip-verify` | 启用 TLS 且不校验服务器证书（自签名证书） | 关 |
 | `--timeout` | 每个阶段（网络、协议）的超时秒数 | 5 |
 | `--no-tcp-check` | 跳过 DNS+TCP 预检，直接测协议 | 关 |
+| `--list` / `--list-tables` | 连接成功后查看数据库列表和当前库的数据表（Redis 为键空间） | 关 |
+| `--list-limit` | 查看数据表时最多显示多少张 | 100 |
 | `--password-env` | 从指定环境变量读取密码 | 读 `DBPING_PASSWORD` |
 | `--no-password` | 不询问密码（无密码连接） | 关 |
 | `--interactive` / `-i` | 强制进入交互式向导 | 关 |
@@ -158,6 +198,7 @@ fi
 | 连接被直接断开 / `invalid connection` | 端口上不是这种数据库（类型或端口选错），或对方要求 TLS / 有协议层 IP 白名单 |
 | TLS 证书校验失败 | 目标是自签名证书，改用跳过校验再测；或目标端口根本没开 TLS，关掉 TLS 选项 |
 | 只有 insert 权限的账号能测吗 | 能。MySQL 的版本查询不需要表权限，能登录就能测通 |
+| 连接成功但看不到数据表 | 账号可能没有查看表结构的权限（元数据只显示有权限的库表），或库本身是空的；换有权限的账号再看 |
 
 ## 构建
 
@@ -249,7 +290,9 @@ ssh user@服务器 'chmod +x /tmp/dbping && /tmp/dbping'
 .
 ├── main.go        # 入口、参数解析、两阶段连接测试、四种数据库的驱动调用
 ├── prompt.go      # 交互式向导（提问、隐藏输入密码、输入校验）
+├── list.go        # 查看数据库列表/数据表、Redis 键空间
 ├── main_test.go   # 单元测试（类型解析、默认值、提示逻辑、Redis 认证、向导流程）
+├── list_test.go   # 列表功能测试（SQL 模拟、Redis 键空间、格式化）
 ├── build.sh       # Linux/macOS 一键交叉编译全部平台
 ├── build.ps1      # Windows PowerShell 一键交叉编译全部平台
 ├── Makefile       # make build / test / dist

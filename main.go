@@ -23,13 +23,14 @@ import (
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
+	chDriver "github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/term"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 // DBType 是支持的数据库类型。
 type DBType string
@@ -55,6 +56,7 @@ type Config struct {
 	TLSSkipVerify bool
 	Timeout       time.Duration // 每个阶段（网络、协议）的超时
 	NoTCPCheck    bool          // 跳过 DNS+TCP 预检，直接测协议
+	ListLimit     int           // 查看数据表时最多显示多少张
 }
 
 func (c *Config) addr() string {
@@ -118,6 +120,7 @@ func main() {
 type options struct {
 	cfg           Config
 	interactive   bool
+	list          bool // 连接成功后查看数据库/数据表列表
 	passwordEnv   string
 	noPassword    bool
 	showVersion   bool
@@ -169,6 +172,9 @@ func parseFlags(args []string) (*options, error) {
 	fs.BoolVar(&o.cfg.TLSSkipVerify, "tls-skip-verify", false, "启用 TLS 且不校验服务器证书")
 	fs.IntVar(&timeoutSec, "timeout", 5, "每阶段超时秒数")
 	fs.BoolVar(&o.cfg.NoTCPCheck, "no-tcp-check", false, "跳过 DNS+TCP 预检")
+	fs.BoolVar(&o.list, "list", false, "连接成功后查看数据库列表和当前库的数据表")
+	fs.BoolVar(&o.list, "list-tables", false, "同 --list")
+	fs.IntVar(&o.cfg.ListLimit, "list-limit", 100, "查看数据表时最多显示多少张")
 	fs.StringVar(&o.passwordEnv, "password-env", "", "从指定环境变量读取密码（默认读 DBPING_PASSWORD）")
 	fs.BoolVar(&o.noPassword, "no-password", false, "不询问密码（无密码连接）")
 	fs.BoolVar(&o.interactive, "interactive", false, "强制进入交互式向导")
@@ -183,6 +189,8 @@ func parseFlags(args []string) (*options, error) {
   dbping                      交互式向导，逐项提示输入
   dbping --type mysql --host 192.168.1.10 --port 3306 --user root
                               参数模式（密码会在终端里隐藏输入）
+  dbping --type mysql --host 192.168.1.10 --user root --database mydb --list
+                              连接成功后查看数据库列表和 mydb 里的数据表
 
 密码不接受明文参数，避免留在 shell 历史和进程列表里；
 可用环境变量传入：DBPING_PASSWORD=xxx dbping --type redis --host 127.0.0.1
@@ -225,6 +233,9 @@ func parseFlags(args []string) (*options, error) {
 	}
 	if o.cfg.RedisDB < 0 {
 		return nil, fmt.Errorf("--redis-db 不能为负数")
+	}
+	if o.cfg.ListLimit < 1 || o.cfg.ListLimit > 10000 {
+		return nil, fmt.Errorf("--list-limit 必须在 1-10000 之间")
 	}
 
 	for _, name := range []string{"type", "t", "host", "port", "user", "u", "database", "d", "redis-db", "ch-protocol", "tls", "tls-skip-verify"} {
@@ -283,10 +294,16 @@ func runOnce(p *prompter, o *options, stdinTTY bool) int {
 		cfg.Password = pw
 	}
 
-	if checkAndReport(&cfg) {
-		return 0
+	if !checkAndReport(&cfg) {
+		return 1
 	}
-	return 1
+	if o.list {
+		if err := listAndReport(&cfg); err != nil {
+			fmt.Fprintln(os.Stderr, "查看列表失败：", err)
+			return 1
+		}
+	}
+	return 0
 }
 
 func displayUser(cfg Config) string {
@@ -308,6 +325,11 @@ func runInteractive(p *prompter, o *options) int {
 			return 2
 		}
 		lastOK = checkAndReport(cfg)
+		if lastOK {
+			if err := p.promptList(cfg, o.list); err != nil {
+				fmt.Println("查看列表失败：", err)
+			}
+		}
 
 		again, err := p.askYesNo("\n再测一个连接？", false)
 		if err != nil || !again {
@@ -442,7 +464,8 @@ func checkProtocol(cfg *Config) (version string, note string, err error) {
 	return "", "", fmt.Errorf("不支持的类型 %q", cfg.Type)
 }
 
-func checkSQL(ctx context.Context, cfg *Config) (string, string, error) {
+// openSQL 按配置打开 MySQL/PostgreSQL 连接（尚未真正拨号，Ping 或查询时才连）。
+func openSQL(cfg *Config) (*sql.DB, string, error) {
 	var driverName, dsn, versionSQL string
 	switch cfg.Type {
 	case TypeMySQL:
@@ -490,11 +513,19 @@ func checkSQL(ctx context.Context, cfg *Config) (string, string, error) {
 
 	db, err := sql.Open(driverName, dsn)
 	if err != nil {
+		return nil, "", err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetConnMaxLifetime(cfg.Timeout + time.Second)
+	return db, versionSQL, nil
+}
+
+func checkSQL(ctx context.Context, cfg *Config) (string, string, error) {
+	db, versionSQL, err := openSQL(cfg)
+	if err != nil {
 		return "", "", err
 	}
 	defer db.Close()
-	db.SetMaxOpenConns(1)
-	db.SetConnMaxLifetime(cfg.Timeout + time.Second)
 
 	if err := db.PingContext(ctx); err != nil {
 		return "", "", err
@@ -506,7 +537,8 @@ func checkSQL(ctx context.Context, cfg *Config) (string, string, error) {
 	return strings.TrimSpace(ver), "", nil
 }
 
-func checkClickHouse(ctx context.Context, cfg *Config) (string, string, error) {
+// openClickHouse 按配置打开 ClickHouse 连接。
+func openClickHouse(cfg *Config) (chDriver.Conn, error) {
 	protocol := clickhouse.Native
 	if cfg.CHProtocol == "http" {
 		protocol = clickhouse.HTTP
@@ -525,7 +557,11 @@ func checkClickHouse(ctx context.Context, cfg *Config) (string, string, error) {
 	if cfg.TLS {
 		opts.TLS = tlsConfigFor(cfg)
 	}
-	conn, err := clickhouse.Open(opts)
+	return clickhouse.Open(opts)
+}
+
+func checkClickHouse(ctx context.Context, cfg *Config) (string, string, error) {
+	conn, err := openClickHouse(cfg)
 	if err != nil {
 		return "", "", err
 	}
@@ -541,7 +577,8 @@ func checkClickHouse(ctx context.Context, cfg *Config) (string, string, error) {
 	return strings.TrimSpace(ver), "", nil
 }
 
-func checkRedis(ctx context.Context, cfg *Config) (string, string, error) {
+// openRedis 按配置创建 Redis 客户端（尚未真正拨号，执行命令时才连）。
+func openRedis(cfg *Config) *redis.Client {
 	opts := &redis.Options{
 		Addr:         cfg.addr(),
 		Username:     cfg.User,
@@ -557,7 +594,11 @@ func checkRedis(ctx context.Context, cfg *Config) (string, string, error) {
 	if cfg.TLS {
 		opts.TLSConfig = tlsConfigFor(cfg)
 	}
-	client := redis.NewClient(opts)
+	return redis.NewClient(opts)
+}
+
+func checkRedis(ctx context.Context, cfg *Config) (string, string, error) {
+	client := openRedis(cfg)
 	defer client.Close()
 
 	pong, err := client.Ping(ctx).Result()
