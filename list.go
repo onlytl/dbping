@@ -46,7 +46,8 @@ func (cfg *Config) listLimit() int {
 // listAndReport 是参数模式 --list 的入口：列数据库，并列当前库的数据表。
 func listAndReport(cfg *Config) error {
 	if cfg.Type == TypeRedis {
-		return listRedisAndReport(cfg)
+		_, err := listRedisAndReport(cfg)
+		return err
 	}
 	dbs, err := listDatabases(cfg)
 	if err != nil {
@@ -58,12 +59,17 @@ func listAndReport(cfg *Config) error {
 		return nil
 	}
 	fmt.Println()
-	return listTablesAndReport(cfg, cfg.Database)
+	_, err = listTablesAndReport(cfg, cfg.Database)
+	return err
 }
 
 // promptList 是交互模式连接成功后的入口。force 为 true 时（命令行带了 --list）
 // 不再询问是否查看，直接列出；选哪个库看表仍由用户输入。
-func (p *prompter) promptList(cfg *Config, force bool) error {
+func (p *prompter) promptList(cfg *Config, force bool, describe string) error {
+	if describe != "" {
+		fmt.Println()
+		return describeAndReport(cfg, describe)
+	}
 	if cfg.Type == TypeRedis {
 		if !force {
 			yes, err := p.askYesNo("\n查看键空间概况和示例键？", true)
@@ -72,7 +78,11 @@ func (p *prompter) promptList(cfg *Config, force bool) error {
 			}
 		}
 		fmt.Println()
-		return listRedisAndReport(cfg)
+		keys, err := listRedisAndReport(cfg)
+		if err != nil {
+			return err
+		}
+		return p.promptDescribeRedisKey(cfg, keys)
 	}
 
 	if !force {
@@ -110,7 +120,66 @@ func (p *prompter) promptList(cfg *Config, force bool) error {
 			return nil
 		}
 		fmt.Println()
-		return listTablesAndReport(cfg, chosen)
+		tables, err := listTablesAndReport(cfg, chosen)
+		if err != nil {
+			return err
+		}
+		return p.promptDescribeTable(cfg, chosen, tables)
+	}
+}
+
+// promptDescribeTable 让用户选一张表看结构，可连续看多张，输入 - 结束。
+func (p *prompter) promptDescribeTable(cfg *Config, database string, tables []tableInfo) error {
+	if len(tables) == 0 {
+		return nil
+	}
+	names := make([]string, len(tables))
+	for i, t := range tables {
+		names[i] = t.Name
+	}
+	for {
+		v, err := p.ask("\n输入序号或表名查看表结构（输入 - 结束）", "-")
+		if err != nil {
+			return nil
+		}
+		chosen, ok := chooseDatabase(v, names)
+		if !ok {
+			fmt.Println("没有这个序号或表名，请重新输入。")
+			continue
+		}
+		if chosen == "" {
+			return nil
+		}
+		fmt.Println()
+		if err := describeTableAndReport(cfg, database, chosen); err != nil {
+			fmt.Println("查看表结构失败：", err)
+		}
+	}
+}
+
+// promptDescribeRedisKey 让用户选一个键看详情，可连续看多个，输入 - 结束。
+func (p *prompter) promptDescribeRedisKey(cfg *Config, sampleKeys []string) error {
+	for {
+		v, err := p.ask("\n输入序号（示例键）或键名查看详情（输入 - 结束）", "-")
+		if err != nil {
+			return nil
+		}
+		v = strings.TrimSpace(v)
+		if v == "" || v == "-" {
+			return nil
+		}
+		key := v
+		if n, convErr := strconv.Atoi(v); convErr == nil {
+			if n < 1 || n > len(sampleKeys) {
+				fmt.Println("序号超出示例键范围，请重新输入，或直接输入键名。")
+				continue
+			}
+			key = sampleKeys[n-1]
+		}
+		fmt.Println()
+		if err := describeRedisAndReport(cfg, key); err != nil {
+			fmt.Println("查看键详情失败：", err)
+		}
 	}
 }
 
@@ -154,11 +223,11 @@ func printDatabases(cfg *Config, dbs []string) {
 	}
 }
 
-// listTablesAndReport 查询并打印某个库的数据表。
-func listTablesAndReport(cfg *Config, database string) error {
+// listTablesAndReport 查询并打印某个库的数据表，返回表清单供后续选表看结构。
+func listTablesAndReport(cfg *Config, database string) ([]tableInfo, error) {
 	tables, total, err := listTables(cfg, database)
 	if err != nil {
-		return wrapListError(err)
+		return nil, wrapListError(err)
 	}
 	fmt.Printf("数据库 %s 的数据表（共 %d 张", database, total)
 	if total > len(tables) {
@@ -167,10 +236,10 @@ func listTablesAndReport(cfg *Config, database string) error {
 	fmt.Println("）：")
 	if len(tables) == 0 {
 		fmt.Println("  （没有看到数据表：库是空的，或当前账号没有查看表结构的权限）")
-		return nil
+		return tables, nil
 	}
 	printTables(tables)
-	return nil
+	return tables, nil
 }
 
 func wrapListError(err error) error {
@@ -485,7 +554,8 @@ func parseRedisKeyspace(info string) []redisDBStat {
 	return stats
 }
 
-func listRedisAndReport(cfg *Config) error {
+// listRedisAndReport 打印键空间概况和示例键，返回示例键清单供后续选键看详情。
+func listRedisAndReport(cfg *Config) ([]string, error) {
 	ctx, cancel := listContext(cfg)
 	defer cancel()
 	client := openRedis(cfg)
@@ -514,11 +584,11 @@ func listRedisAndReport(cfg *Config) error {
 
 	total, err := client.DBSize(ctx).Result()
 	if err != nil {
-		return wrapListError(err)
+		return nil, wrapListError(err)
 	}
 	if total == 0 {
 		fmt.Printf("\n当前 DB %d 是空的，没有键可看。\n", cfg.RedisDB)
-		return nil
+		return nil, nil
 	}
 	sampleCap := cfg.listLimit()
 	if sampleCap > 20 {
@@ -526,19 +596,19 @@ func listRedisAndReport(cfg *Config) error {
 	}
 	keys, err := scanSampleKeys(ctx, client, sampleCap)
 	if err != nil {
-		return wrapListError(err)
+		return nil, wrapListError(err)
 	}
 	fmt.Printf("\n当前 DB %d 共 %s 个键，示例（最多 %d 个，用 SCAN 采样，不阻塞服务端）：\n",
 		cfg.RedisDB, formatRows(&total), sampleCap)
 	types := keyTypes(ctx, client, keys)
 	for i, k := range keys {
 		if types[i] != "" {
-			fmt.Printf("  %s（%s）\n", k, types[i])
+			fmt.Printf("  %d) %s（%s）\n", i+1, k, types[i])
 		} else {
-			fmt.Printf("  %s\n", k)
+			fmt.Printf("  %d) %s\n", i+1, k)
 		}
 	}
-	return nil
+	return keys, nil
 }
 
 // scanSampleKeys 用 SCAN 游标采样最多 cap 个键，避免 KEYS 命令阻塞服务端。

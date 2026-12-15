@@ -150,17 +150,17 @@ func TestListRedis(t *testing.T) {
 	port, _ := strconv.Atoi(portStr)
 	cfg := &Config{Type: TypeRedis, Host: host, Port: port, Timeout: 3 * time.Second, ListLimit: 100}
 
-	if err := listRedisAndReport(cfg); err != nil {
+	if _, err := listRedisAndReport(cfg); err != nil {
 		t.Fatal(err)
 	}
 	// 交互入口：回答 y 后应列出键空间
-	p := &prompter{r: bufio.NewReader(strings.NewReader("y\n")), tty: false}
-	if err := p.promptList(cfg, false); err != nil {
+	p := &prompter{r: bufio.NewReader(strings.NewReader("y\n-\n")), tty: false}
+	if err := p.promptList(cfg, false, ""); err != nil {
 		t.Fatal(err)
 	}
 	// 回答 n 应直接跳过
 	p2 := &prompter{r: bufio.NewReader(strings.NewReader("n\n")), tty: false}
-	if err := p2.promptList(cfg, false); err != nil {
+	if err := p2.promptList(cfg, false, ""); err != nil {
 		t.Fatal(err)
 	}
 }

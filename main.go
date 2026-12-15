@@ -30,7 +30,7 @@ import (
 	"golang.org/x/term"
 )
 
-var version = "0.2.0"
+var version = "0.3.0"
 
 // DBType 是支持的数据库类型。
 type DBType string
@@ -120,7 +120,8 @@ func main() {
 type options struct {
 	cfg           Config
 	interactive   bool
-	list          bool // 连接成功后查看数据库/数据表列表
+	list          bool   // 连接成功后查看数据库/数据表列表
+	describe      string // 连接成功后查看指定表结构（Redis 为键名）
 	passwordEnv   string
 	noPassword    bool
 	showVersion   bool
@@ -175,6 +176,8 @@ func parseFlags(args []string) (*options, error) {
 	fs.BoolVar(&o.list, "list", false, "连接成功后查看数据库列表和当前库的数据表")
 	fs.BoolVar(&o.list, "list-tables", false, "同 --list")
 	fs.IntVar(&o.cfg.ListLimit, "list-limit", 100, "查看数据表时最多显示多少张")
+	fs.StringVar(&o.describe, "describe", "", "连接成功后查看指定表结构（可用 库名.表名；Redis 填键名）")
+	fs.StringVar(&o.describe, "table", "", "同 --describe")
 	fs.StringVar(&o.passwordEnv, "password-env", "", "从指定环境变量读取密码（默认读 DBPING_PASSWORD）")
 	fs.BoolVar(&o.noPassword, "no-password", false, "不询问密码（无密码连接）")
 	fs.BoolVar(&o.interactive, "interactive", false, "强制进入交互式向导")
@@ -191,6 +194,8 @@ func parseFlags(args []string) (*options, error) {
                               参数模式（密码会在终端里隐藏输入）
   dbping --type mysql --host 192.168.1.10 --user root --database mydb --list
                               连接成功后查看数据库列表和 mydb 里的数据表
+  dbping --type mysql --host 192.168.1.10 --user root --describe mydb.users
+                              连接成功后查看 users 表的字段结构
 
 密码不接受明文参数，避免留在 shell 历史和进程列表里；
 可用环境变量传入：DBPING_PASSWORD=xxx dbping --type redis --host 127.0.0.1
@@ -303,6 +308,15 @@ func runOnce(p *prompter, o *options, stdinTTY bool) int {
 			return 1
 		}
 	}
+	if o.describe != "" {
+		if o.list {
+			fmt.Println()
+		}
+		if err := describeAndReport(&cfg, o.describe); err != nil {
+			fmt.Fprintln(os.Stderr, "查看表结构失败：", err)
+			return 1
+		}
+	}
 	return 0
 }
 
@@ -326,7 +340,7 @@ func runInteractive(p *prompter, o *options) int {
 		}
 		lastOK = checkAndReport(cfg)
 		if lastOK {
-			if err := p.promptList(cfg, o.list); err != nil {
+			if err := p.promptList(cfg, o.list, o.describe); err != nil {
 				fmt.Println("查看列表失败：", err)
 			}
 		}

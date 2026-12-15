@@ -13,7 +13,7 @@
 - 每种失败都附排查提示：连接超时提示查防火墙/白名单、认证失败提示 MySQL 账号 Host 限制等
 - 密码隐藏输入，不接受明文参数，避免留在 shell 历史和进程列表里；脚本可用环境变量传密码
 - 支持 TLS（含跳过证书校验，适配自签名证书）
-- **连接成功后可查看数据库列表和数据表**（表名、类型/引擎、行数估算、大小）；Redis 显示键空间概况和示例键
+- **连接成功后可查看数据库列表和数据表**（表名、类型/引擎、行数估算、大小），并可进一步**查看表结构**（字段、类型、是否可空、主键/索引、默认值、备注）；Redis 显示键空间概况、示例键和键详情
 - 测完可连续再测下一个连接，上一轮输入自动作为默认值
 - 退出码明确（0 成功 / 1 连接失败 / 2 参数错误），方便脚本判断
 - 纯 Go 实现、`CGO_ENABLED=0` 静态链接，交叉编译到各平台都是单文件
@@ -39,7 +39,7 @@ Windows 下把 `./dbping` 换成 `.\dbping.exe`。
 
 ```text
 $ ./dbping
-dbping 0.2.0 —— 数据库连接测试
+dbping 0.3.0 —— 数据库连接测试
 请选择数据库类型：
   1) MySQL
   2) PostgreSQL
@@ -75,6 +75,17 @@ dbping 0.2.0 —— 数据库连接测试
   products    BASE TABLE   1,024         512.0 KB
   users       BASE TABLE   12,345        2.3 MB
 
+输入序号或表名查看表结构（输入 - 结束） [-]: users
+
+表 mydb.users 的结构（共 4 列）：
+  字段        类型             可空  键     默认值              备注
+  id          bigint unsigned  否    主键   -                   auto_increment；主键
+  name        varchar(64)      是    索引   -                   姓名
+  email       varchar(128)     否    唯一   -                   -
+  created_at  datetime         否    -      CURRENT_TIMESTAMP   -
+
+输入序号或表名查看表结构（输入 - 结束） [-]: -
+
 再测一个连接？ [y/N]:
 ```
 
@@ -107,6 +118,24 @@ dbping 0.2.0 —— 数据库连接测试
 ```
 
 未指定 `--database` 时（MySQL）只列数据库列表。查看失败（例如账号没有查看元数据的权限）时，参数模式退出码为 1；交互模式会提示原因但不影响连接测试结果。
+
+### 查看表结构
+
+列出数据表后，交互模式会继续询问选哪张表看结构（输入序号或表名，可连续看多张，输入 `-` 结束），显示字段名、类型、是否可空、主键/唯一/索引、默认值和备注（自增、注释等）：
+
+- **MySQL**：查 `information_schema.COLUMNS`，主键/唯一/索引来自 `COLUMN_KEY`。
+- **PostgreSQL**：查系统目录，主键有标注；表名可带 schema（如 `tenant.orders`），不带默认 `public`。
+- **ClickHouse**：查 `system.columns`，标注主键/排序键，默认值显示 `DEFAULT`/`MATERIALIZED` 等表达式，`Nullable(...)` 类型显示为可空。
+- **Redis**：对应查看键详情——类型、TTL、编码、占用内存、长度和内容示例（最多 10 条、长值截断；hash/list/set/zset/stream 都支持）。注意内容示例会把真实数据打到终端，敏感键慎用。
+
+参数模式用 `--describe`（别名 `--table`）直接看指定表，可与 `--list` 组合（先列库表，再看结构）：
+
+```bash
+./dbping --type mysql --host 192.168.1.10 --user root --describe mydb.users
+./dbping --type pgsql --host 10.0.0.5 --database appdb --describe tenant.orders
+./dbping --type clickhouse --host 10.0.0.6 --describe analytics.events
+./dbping --type redis --host 10.0.0.7 --describe 'session:abc'
+```
 
 ### 参数模式（脚本调用）
 
@@ -171,6 +200,7 @@ fi
 | `--no-tcp-check` | 跳过 DNS+TCP 预检，直接测协议 | 关 |
 | `--list` / `--list-tables` | 连接成功后查看数据库列表和当前库的数据表（Redis 为键空间） | 关 |
 | `--list-limit` | 查看数据表时最多显示多少张 | 100 |
+| `--describe` / `--table` | 连接成功后查看指定表结构（可用 `库名.表名`；Redis 填键名） | 无 |
 | `--password-env` | 从指定环境变量读取密码 | 读 `DBPING_PASSWORD` |
 | `--no-password` | 不询问密码（无密码连接） | 关 |
 | `--interactive` / `-i` | 强制进入交互式向导 | 关 |
@@ -291,8 +321,10 @@ ssh user@服务器 'chmod +x /tmp/dbping && /tmp/dbping'
 ├── main.go        # 入口、参数解析、两阶段连接测试、四种数据库的驱动调用
 ├── prompt.go      # 交互式向导（提问、隐藏输入密码、输入校验）
 ├── list.go        # 查看数据库列表/数据表、Redis 键空间
+├── describe.go    # 查看表结构（字段/类型/主键）、Redis 键详情
 ├── main_test.go   # 单元测试（类型解析、默认值、提示逻辑、Redis 认证、向导流程）
 ├── list_test.go   # 列表功能测试（SQL 模拟、Redis 键空间、格式化）
+├── describe_test.go # 表结构测试（SQL 模拟、Redis 键详情）
 ├── build.sh       # Linux/macOS 一键交叉编译全部平台
 ├── build.ps1      # Windows PowerShell 一键交叉编译全部平台
 ├── Makefile       # make build / test / dist
