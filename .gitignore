@@ -1,0 +1,12 @@
+# 构建产物
+dist/
+dbping
+dbping.exe
+dbping-*
+*.tar.gz
+*.zip
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
